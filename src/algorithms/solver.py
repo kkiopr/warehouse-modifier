@@ -13,7 +13,10 @@ from __future__ import annotations
 import time
 import numpy as np
 
-from core import Warehouse, OrderSet
+try:
+    from .core import Warehouse, OrderSet
+except ImportError:  # direct script execution from src/algorithms
+    from core import Warehouse, OrderSet
 
 
 class Problem:
