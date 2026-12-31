@@ -1,0 +1,39 @@
+import type { DemandDelta, WarehouseLayout } from './types'
+
+export function formatNumber(value: number | null | undefined, digits = 0): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return '—'
+  return new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(value)
+}
+
+export function formatPct(value: number | null | undefined, digits = 1): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return '—'
+  const sign = value > 0 ? '+' : ''
+  return `${sign}${value.toFixed(digits)}%`
+}
+
+export function formatMultiplier(multiplier: number): string {
+  return Number.isInteger(multiplier) ? String(multiplier) : String(Number(multiplier.toFixed(3)))
+}
+
+export function describeDelta(delta: DemandDelta, layout?: WarehouseLayout | null): string {
+  const mult = `×${formatMultiplier(delta.multiplier)}`
+  if (delta.target_type === 'all') return `All SKUs ${mult}`
+  if (delta.target_type === 'category') return `Category ${delta.target} ${mult}`
+  const sku =
+    layout && typeof delta.target === 'number' ? layout.sku_catalog[delta.target] : null
+  if (sku) return `${sku.name ?? `SKU-${sku.id}`} (SKU ${sku.id}) ${mult}`
+  return `SKU ${delta.target} ${mult}`
+}
+
+export function activeSlotCount(layout: WarehouseLayout): number {
+  return layout.active_slots === null
+    ? layout.n_aisles * layout.slots_per_aisle
+    : layout.active_slots.length
+}
+
+export function layoutSummary(layout: WarehouseLayout): string {
+  return `${layout.n_aisles}×${layout.slots_per_aisle} slots · ${layout.sku_catalog.length} SKUs · ${activeSlotCount(layout)} active`
+}

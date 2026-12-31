@@ -72,12 +72,20 @@ class Catalog:
         self.pop = 1.0 / ranks**zipf_s
         self.cat = rng.integers(0, n_cats, n_skus)
 
-    def orders(self, n_orders, cat_mult=None, seed=1, mean_size=4.0, p_cat=0.6) -> OrderSet:
+    def orders(self, n_orders, cat_mult=None, seed=1, mean_size=4.0, p_cat=0.6,
+               sku_mult=None) -> OrderSet:
         rng = np.random.default_rng(seed)
         mult = np.ones(self.n_cats)
         for c, m in (cat_mult or {}).items():
             mult[c] = m
         w = self.pop * mult[self.cat]  # scenario-adjusted weight per SKU
+        if sku_mult is not None:
+            sm = np.asarray(sku_mult, dtype=float)
+            if len(sm) != self.n_skus:
+                raise ValueError(f"sku_mult must have length {self.n_skus}")
+            w = w * sm
+        if not np.isfinite(w).all() or (w < 0).any() or w.sum() <= 0:
+            raise ValueError("scenario weights must be finite, non-negative, and sum > 0")
         glob_cdf = np.cumsum(w) / w.sum()
         cat_ids, cat_cdf = [], []
         for c in range(self.n_cats):
