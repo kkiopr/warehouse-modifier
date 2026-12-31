@@ -609,11 +609,7 @@ export default function App() {
         ? 'bg-rose-300'
         : 'bg-amber-200'
   const heroSubtitle =
-    connection === 'online' && layout
-      ? `Connected to the optimizer. Demo warehouse ready: ${layoutSummary(layout)}. Upload a WMS screenshot or describe a demand shift below.`
-      : connection === 'offline'
-        ? `Backend offline at ${API_DISPLAY}. Start it with “uvicorn backend.app.main:app --reload --port 8000”, then refresh. You can still ask general warehouse questions.`
-        : 'Connecting to the warehouse optimizer…'
+    'Visualize a future before it happens. Upload a WMS screenshot or describe a demand shift below.'
 
   return (
     <div
