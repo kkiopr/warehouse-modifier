@@ -35,6 +35,29 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
         return default
 
 
+class DailyQuota:
+    """Simple per-process UTC-day quota (resets on restart/redeploy)."""
+
+    def __init__(self, limit: int):
+        self.limit = max(0, int(limit))
+        self._day = time.strftime("%Y-%m-%d", time.gmtime())
+        self._count = 0
+        self._lock = threading.Lock()
+
+    def try_consume(self) -> bool:
+        if self.limit <= 0:
+            return True
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        with self._lock:
+            if today != self._day:
+                self._day = today
+                self._count = 0
+            if self._count >= self.limit:
+                return False
+            self._count += 1
+            return True
+
+
 class RateLimiter:
     """Sliding-window per-key limiter kept in process memory."""
 
@@ -183,9 +206,8 @@ class SecurityMiddleware:
                     return
 
             if method in {"POST", "PUT", "PATCH"}:
-                max_bytes = (
-                    self.upload_max_bytes if path == "/api/warehouse/extract" else self.json_max_bytes
-                )
+                is_upload = path in ("/api/warehouse/extract", "/api/warehouse/import")
+                max_bytes = self.upload_max_bytes if is_upload else self.json_max_bytes
                 if self._content_length(scope) > max_bytes:
                     response = JSONResponse(
                         status_code=413,

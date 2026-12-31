@@ -20,6 +20,7 @@ from backend.app.providers.vision import (
 )
 from backend.app.schemas import (
     ExtractionResponse,
+    LayoutImportResponse,
     OptimizeRequest,
     OptimizeResponse,
     RouteRequest,
@@ -30,8 +31,9 @@ from backend.app.schemas import (
     SyntheticLayoutRequest,
     WarehouseLayout,
 )
-from backend.app.security import SecurityMiddleware
-from backend.app.services.extraction import payload_to_layout
+from backend.app.security import DailyQuota, SecurityMiddleware
+from backend.app.services.extraction import extraction_summary, payload_to_layout
+from backend.app.services.import_layout import LayoutImportError, parse_layout_import
 from backend.app.services.layout import synthetic_layout, warehouse_from_layout
 from backend.app.services.optimize import OptimizationError, run_experiment
 from backend.app.services.routes import routes_for_lists
@@ -39,14 +41,26 @@ from backend.app.services.scenario import parse_scenario_text
 
 APP_VERSION = "0.3.0"
 MAX_IMAGE_BYTES = int(float(os.getenv("VISION_MAX_IMAGE_MB") or "10") * 1024 * 1024)
-ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/bmp"}
+MAX_IMPORT_BYTES = int(float(os.getenv("MAX_IMPORT_MB") or "5") * 1024 * 1024)
+_ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/bmp"}
+
+
+def _vision_daily_limit() -> int:
+    try:
+        return max(0, int(os.getenv("VISION_DAILY_LIMIT") or "50"))
+    except ValueError:
+        return 50
+
+
+# Hard cap on provider calls per UTC day (per process) to protect free/paid credits.
+VISION_DAILY_QUOTA = DailyQuota(_vision_daily_limit())
 
 app = FastAPI(
     title="Warehouse Modifier API",
     version=APP_VERSION,
     description=(
         "Move-capped warehouse slotting optimization (VNS/ALNS), pick-route generation, "
-        "and WMS layout screenshot extraction."
+        "CSV/JSON layout import, and optional WMS layout screenshot extraction."
     ),
 )
 
@@ -54,7 +68,7 @@ app = FastAPI(
 # SecurityMiddleware is the inner layer; CORSMiddleware (when configured) wraps it.
 app.add_middleware(
     SecurityMiddleware,
-    upload_max_bytes=MAX_IMAGE_BYTES + 2 * 1024 * 1024,
+    upload_max_bytes=max(MAX_IMAGE_BYTES, MAX_IMPORT_BYTES) + 2 * 1024 * 1024,
 )
 
 # Cross-origin browser access is disabled unless explicitly allowlisted.
@@ -175,16 +189,59 @@ def _matches_image_type(content_type: str, data: bytes) -> bool:
     return False
 
 
+@app.post("/api/warehouse/import", response_model=LayoutImportResponse)
+async def import_warehouse_layout(
+    file: UploadFile = File(..., description="CSV or JSON warehouse layout export"),
+) -> LayoutImportResponse:
+    filename = file.filename or "layout"
+    suffix = Path(filename).suffix.lower()
+    content_type = (file.content_type or "").lower()
+    if suffix == ".csv" or (
+        not suffix and content_type in ("text/csv", "application/csv", "application/vnd.ms-excel")
+    ):
+        fmt = "csv"
+    elif suffix == ".json" or (
+        not suffix and content_type in ("application/json", "text/json")
+    ):
+        fmt = "json"
+    else:
+        raise HTTPException(
+            status_code=415,
+            detail="unsupported file type; upload a .csv or .json warehouse layout export",
+        )
+    data = await file.read(MAX_IMPORT_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="uploaded file is empty")
+    if len(data) > MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"file is too large; max is {MAX_IMPORT_BYTES} bytes",
+        )
+    try:
+        layout, warnings, notes = parse_layout_import(
+            data, fmt, default_name=Path(filename).stem or "imported"
+        )
+    except LayoutImportError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return LayoutImportResponse(
+        layout=layout,
+        summary=extraction_summary(layout, warnings),
+        format=fmt,  # type: ignore[arg-type]
+        notes=notes,
+        warnings=warnings,
+    )
+
+
 @app.post("/api/warehouse/extract", response_model=ExtractionResponse)
 async def extract_warehouse(
     file: UploadFile = File(..., description="WMS layout screenshot (PNG/JPEG/WebP/GIF/BMP)"),
     provider: VisionProvider = Depends(get_vision_provider),
 ) -> ExtractionResponse:
     content_type = (file.content_type or "").lower()
-    if content_type not in ALLOWED_IMAGE_TYPES:
+    if content_type not in _ALLOWED_IMAGE_TYPES:
         raise HTTPException(
             status_code=415,
-            detail=f"unsupported image content type {content_type!r}; allowed: {sorted(ALLOWED_IMAGE_TYPES)}",
+            detail=f"unsupported image content type {content_type!r}; allowed: {sorted(_ALLOWED_IMAGE_TYPES)}",
         )
     # Read at most one byte past the limit so oversized uploads are never buffered in full.
     data = await file.read(MAX_IMAGE_BYTES + 1)
@@ -200,10 +257,24 @@ async def extract_warehouse(
             status_code=400,
             detail=f"uploaded file is not a valid {content_type} image",
         )
+    if not VISION_DAILY_QUOTA.try_consume():
+        raise HTTPException(
+            status_code=429,
+            detail="Daily screenshot extraction limit reached. Try again tomorrow.",
+        )
     payload = await run_in_threadpool(provider.extract_layout, data, content_type)
     layout, warnings = payload_to_layout(payload, name=file.filename or "extracted")
+    if not payload.is_warehouse_layout or not layout.loc0:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "This image doesn't look like a usable WMS warehouse layout. "
+                "Upload a warehouse map screenshot; your current layout was not changed."
+            ),
+        )
     return ExtractionResponse(
         layout=layout,
+        summary=extraction_summary(layout, warnings),
         provider=provider.provider_name,
         model=provider.model_name,
         confidence=payload.confidence,

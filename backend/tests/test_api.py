@@ -302,6 +302,14 @@ def test_extract_with_fake_provider_normalizes_layout():
     assert data["model"] == "fake-vision-1"
     assert data["confidence"] == pytest.approx(0.8)
     assert data["needs_review"] is True  # warnings force review
+    summary = data["summary"]
+    assert summary["total_slots"] == 8
+    assert summary["active_slots"] == 6
+    assert summary["inactive_slots"] == 2
+    assert summary["occupied_slots"] == 3
+    assert summary["fill_rate_pct"] == pytest.approx(50.0)
+    assert summary["unique_sku_labels"] == 2
+    assert summary["warnings_count"] == len(data["warnings"])
     layout = data["layout"]
     assert layout["n_aisles"] == 2
     assert layout["slots_per_aisle"] == 4
@@ -343,6 +351,244 @@ def test_extract_rejects_fake_image_bytes():
         app.dependency_overrides.clear()
     assert r.status_code == 400
     assert "not a valid image/png" in r.json()["detail"]
+
+
+def test_extract_rejects_non_warehouse_payload():
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"fake-png-bytes"
+    payload = VisionExtractionPayload.model_validate(
+        {
+            "n_aisles": 1,
+            "slots_per_aisle": 1,
+            "is_warehouse_layout": False,
+            "occupied_slots": [],
+            "notes": "not a warehouse map",
+            "confidence": 0.0,
+            "needs_review": True,
+        }
+    )
+    fake = FakeVisionProvider(payload)
+    app.dependency_overrides[get_vision_provider] = lambda: fake
+    try:
+        r = client.post(
+            "/api/warehouse/extract",
+            files={"file": ("not-wms.png", png_bytes, "image/png")},
+        )
+    finally:
+        app.dependency_overrides.clear()
+    assert r.status_code == 422
+    assert "doesn't look like a usable WMS warehouse layout" in r.json()["detail"]
+
+
+def test_extract_rejects_empty_warehouse_payload():
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"fake-png-bytes"
+    fake = FakeVisionProvider(
+        VisionExtractionPayload(n_aisles=2, slots_per_aisle=2, occupied_slots=[])
+    )
+    app.dependency_overrides[get_vision_provider] = lambda: fake
+    try:
+        r = client.post(
+            "/api/warehouse/extract",
+            files={"file": ("blank.png", png_bytes, "image/png")},
+        )
+    finally:
+        app.dependency_overrides.clear()
+    assert r.status_code == 422
+
+
+def test_import_csv_layout_with_metadata():
+    csv_text = (
+        "# name: CSV warehouse\n"
+        "# n_aisles: 3\n"
+        "# slots_per_aisle: 4\n"
+        "# pitch: 2.5\n"
+        "# inactive_slots: 11\n"
+        "# Inactive slots use 0-based slot ids.\n"
+        "aisle,depth,sku,category\n"
+        "1,1,SKU-A,0\n"
+        "1,2,SKU-B,1\n"
+        "2,1,SKU-A,0\n"
+        "3,3,SKU-C,2\n"
+    )
+    r = client.post(
+        "/api/warehouse/import",
+        files={"file": ("layout.csv", csv_text.encode("utf-8"), "text/csv")},
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["format"] == "csv"
+    assert data["warnings"] == []
+    assert "1-based" in data["notes"]
+    layout = data["layout"]
+    assert layout["name"] == "CSV warehouse"
+    assert layout["n_aisles"] == 3
+    assert layout["slots_per_aisle"] == 4
+    assert layout["pitch"] == pytest.approx(2.5)
+    assert layout["active_slots"] == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert layout["loc0"] == [0, 1, 4, 10]
+    assert [s["name"] for s in layout["sku_catalog"]] == ["SKU-A", "SKU-B", "SKU-A", "SKU-C"]
+    assert [s["category"] for s in layout["sku_catalog"]] == [0, 1, 0, 2]
+    summary = data["summary"]
+    assert summary["total_slots"] == 12
+    assert summary["active_slots"] == 11
+    assert summary["inactive_slots"] == 1
+    assert summary["occupied_slots"] == 4
+    assert summary["unique_sku_labels"] == 3
+
+
+def test_import_csv_zero_based_with_inferred_dimensions():
+    csv_text = "aisle,depth,sku\n0,1,SKU-X\n1,2,SKU-Y\n"
+    r = client.post(
+        "/api/warehouse/import",
+        files={"file": ("simple.csv", csv_text.encode("utf-8-sig"), "text/csv")},
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()
+    layout = data["layout"]
+    assert layout["n_aisles"] == 2
+    assert layout["slots_per_aisle"] == 2
+    assert layout["loc0"] == [0, 3]
+    assert layout["active_slots"] is None
+    assert "Grid size inferred" in data["notes"]
+    assert "no category values" in data["notes"]
+    assert data["summary"]["fill_rate_pct"] == pytest.approx(50.0)
+
+
+def test_import_csv_status_column_and_string_categories():
+    csv_text = (
+        "aisle,depth,sku,category,active\n"
+        "0,1,SKU-A,Zone A,active\n"
+        "0,2,SKU-B,Zone B,active\n"
+        "1,1,,,inactive\n"
+    )
+    r = client.post(
+        "/api/warehouse/import",
+        files={"file": ("status.csv", csv_text.encode("utf-8"), "text/csv")},
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()
+    layout = data["layout"]
+    assert layout["active_slots"] == [0, 1, 3]
+    assert layout["loc0"] == [0, 1]
+    assert [s["category"] for s in layout["sku_catalog"]] == [0, 1]
+    assert data["summary"]["inactive_slots"] == 1
+
+
+def test_import_json_friendly_format():
+    payload = {
+        "name": "JSON WH",
+        "n_aisles": 2,
+        "slots_per_aisle": 3,
+        "pitch": 3.0,
+        "inactive_slots": [5],
+        "slots": [
+            {"aisle": 1, "depth": 1, "sku": "SKU-1", "category": 0},
+            {"aisle": 1, "depth": 3, "sku": "SKU-2", "category": "Zone B"},
+            {"aisle": 2, "depth": 2, "sku": "SKU-3"},
+        ],
+    }
+    r = client.post(
+        "/api/warehouse/import",
+        files={
+            "file": (
+                "layout.json",
+                json.dumps(payload).encode("utf-8"),
+                "application/json",
+            )
+        },
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["format"] == "json"
+    assert data["warnings"] == []
+    layout = data["layout"]
+    assert layout["name"] == "JSON WH"
+    assert layout["loc0"] == [0, 2, 4]
+    assert layout["active_slots"] == [0, 1, 2, 3, 4]
+    assert [s["name"] for s in layout["sku_catalog"]] == ["SKU-1", "SKU-2", "SKU-3"]
+    assert "no category" in data["notes"]
+    assert data["summary"]["occupied_slots"] == 3
+    assert data["summary"]["active_slots"] == 5
+
+
+def test_import_json_full_warehouse_layout_roundtrip():
+    layout = client.post("/api/warehouse/synthetic", json=_synthetic_layout_body(n_skus=12)).json()
+    r = client.post(
+        "/api/warehouse/import",
+        files={
+            "file": (
+                "roundtrip.json",
+                json.dumps(layout).encode("utf-8"),
+                "application/json",
+            )
+        },
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["layout"] == layout
+    assert data["format"] == "json"
+    assert "full WarehouseLayout" in data["notes"]
+    assert data["summary"]["occupied_slots"] == 12
+
+
+def test_import_rejects_bad_files_with_helpful_errors():
+    cases = [
+        (
+            "layout.txt",
+            b"hello",
+            "text/plain",
+            415,
+            "unsupported file type",
+        ),
+        (
+            "empty.csv",
+            b"",
+            "text/csv",
+            400,
+            "file is empty",
+        ),
+        (
+            "missing-columns.csv",
+            b"depth,sku\n1,SKU-A\n",
+            "text/csv",
+            422,
+            "missing required column",
+        ),
+        (
+            "duplicate.csv",
+            b"aisle,depth,sku\n1,1,SKU-A\n1,1,SKU-B\n",
+            "text/csv",
+            422,
+            "duplicate occupied slot",
+        ),
+        (
+            "out-of-range.csv",
+            b"# n_aisles: 2\n# slots_per_aisle: 2\naisle,depth,sku\n1,1,SKU-A\n3,1,SKU-B\n",
+            "text/csv",
+            422,
+            "outside the 2-aisle grid",
+        ),
+        (
+            "no-skus.csv",
+            b"aisle,depth,sku\n0,1,\n",
+            "text/csv",
+            422,
+            "no occupied SKU placements",
+        ),
+        (
+            "broken.json",
+            b"{not json",
+            "application/json",
+            422,
+            "invalid JSON",
+        ),
+    ]
+    for filename, content, content_type, status, needle in cases:
+        r = client.post(
+            "/api/warehouse/import",
+            files={"file": (filename, content, content_type)},
+        )
+        assert r.status_code == status, (filename, r.text)
+        assert needle in r.json()["detail"], (filename, r.json())
 
 
 def test_security_headers_and_api_no_store():
@@ -409,6 +655,39 @@ def test_vision_provider_calls_openai_compatible_endpoint(monkeypatch):
     assert captured["json"]["model"] == "test-vlm"
     user_content = captured["json"]["messages"][1]["content"]
     assert user_content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_vision_provider_flags_truncated_output(monkeypatch):
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": '{"n_aisles": 1, "occupied_slots": ['},
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(
+        "backend.app.providers.vision.httpx.post",
+        lambda *a, **k: FakeResponse(),
+    )
+    provider = OpenAICompatibleVisionProvider(
+        VisionConfig(
+            provider="openai_compatible",
+            api_base="http://localhost:11434/v1",
+            api_key=None,
+            model="m",
+            timeout=5.0,
+            max_tokens=8192,
+        )
+    )
+    with pytest.raises(VisionProviderError, match="VISION_MAX_TOKENS"):
+        provider.extract_layout(b"x", "image/png")
 
 
 def test_vision_provider_http_error_raises(monkeypatch):

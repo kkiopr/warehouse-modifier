@@ -3,7 +3,40 @@ from __future__ import annotations
 
 import zlib
 
-from backend.app.schemas import SkuInfo, VisionExtractionPayload, WarehouseLayout
+from backend.app.schemas import (
+    ExtractionSummary,
+    SkuInfo,
+    VisionExtractionPayload,
+    WarehouseLayout,
+)
+
+
+def extraction_summary(layout: WarehouseLayout, warnings: list[str]) -> ExtractionSummary:
+    total_slots = layout.n_slots
+    active_slots = (
+        total_slots if layout.active_slots is None else len(layout.active_slots)
+    )
+    occupied_slots = len(layout.loc0)
+    labels = {
+        (sku.name or "").strip().lower()
+        for sku in layout.sku_catalog
+        if (sku.name or "").strip()
+    }
+    categories = {sku.category for sku in layout.sku_catalog}
+    return ExtractionSummary(
+        n_aisles=layout.n_aisles,
+        slots_per_aisle=layout.slots_per_aisle,
+        total_slots=total_slots,
+        active_slots=active_slots,
+        inactive_slots=max(0, total_slots - active_slots),
+        occupied_slots=occupied_slots,
+        fill_rate_pct=(
+            round(100.0 * occupied_slots / active_slots) if active_slots else 0.0
+        ),
+        unique_sku_labels=len(labels),
+        categories_used=len(categories),
+        warnings_count=len(warnings),
+    )
 
 
 def payload_to_layout(

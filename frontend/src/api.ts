@@ -1,5 +1,6 @@
 import type {
   ExtractionResponse,
+  LayoutImportResponse,
   OptimizeRequest,
   OptimizeResponse,
   ScenarioParseResponse,
@@ -109,6 +110,15 @@ export function runOptimization(req: OptimizeRequest): Promise<OptimizeResponse>
     method: 'POST',
     headers: jsonHeaders,
     body: JSON.stringify(req),
+  })
+}
+
+export function importWarehouseLayout(file: File): Promise<LayoutImportResponse> {
+  const form = new FormData()
+  form.append('file', file)
+  return request('/api/warehouse/import', {
+    method: 'POST',
+    body: form,
   })
 }
 

@@ -4,10 +4,11 @@ Move-capped warehouse slotting optimization: reposition at most `K` SKUs to redu
 pick travel after demand shifts, using VNS and ALNS over a fast proxy objective
 and an exact comb-layout route evaluator.
 
-Includes a FastAPI backend (optimization, route generation, WMS screenshot
-extraction), a terminal dashboard that consumes the exact same service, and a
-local chat frontend (`frontend/`) adapted from the Figma Make "Warehouse AI Chat
-Prototype" that connects to the backend through `/api`.
+Includes a FastAPI backend (optimization, route generation, CSV/JSON layout
+import, and optional WMS screenshot extraction), a terminal dashboard that
+consumes the exact same service, and a local chat frontend (`frontend/`)
+adapted from the Figma Make "Warehouse AI Chat Prototype" that connects to the
+backend through `/api`.
 
 ## Requirements
 
@@ -60,9 +61,12 @@ the `/api` references with that base URL.
 On load the chat connects to `/api/health` and loads a demo warehouse
 (`16×25`, 300 SKUs, 8 categories). You can then:
 
-- Upload or drag a WMS layout screenshot (image button) to call
-  `/api/warehouse/extract`. If extraction is unavailable the message explains
-  that and keeps the current layout.
+- Upload or drag a **CSV or JSON layout export** (file button) to call
+  `/api/warehouse/import`. Successful import shows a reading summary (grid
+  dimensions, active/occupied slots, fill rate, unique labels, categories,
+  notes/warnings) and immediately runs baseline optimization on the imported
+  layout so you get travel math right away. Template files are available from
+  the links under the message box.
 - Describe a demand shift such as `categories 0 and 1 x3`, `SKU-012 x2`, or
   `all SKUs +50%`. The text is parsed by `/api/scenario/parse`, then
   `/api/optimize` runs VNS/ALNS and renders before/after heatmaps, moved SKUs,
@@ -116,11 +120,20 @@ Put nginx/Caddy in front for HTTPS and optionally request/rate limits.
   server-side session state, and writes no uploaded files to disk. Chat state
   lives only in browser memory; closing/refreshing the tab ends the session.
   API responses send `Cache-Control: no-store`.
-- **Uploads** are processed in memory, limited to `VISION_MAX_IMAGE_MB`
-  (default 10 MB), checked for allowed MIME types and real image file
-  signatures, and sent to the configured vision provider for that request only.
-  With hosted providers the image leaves your server to that provider; use
-  Ollama if screenshots must stay local.
+- **CSV/JSON layout imports** are processed in memory, limited to
+  `MAX_IMPORT_MB` (default 5 MB) and bounded row/SKU/slot counts. Invalid or
+  incomplete files return 422 with a specific error and never replace the
+  current workspace layout. No external service or model is called.
+- **Optional screenshot uploads** are processed in memory, limited to
+  `VISION_MAX_IMAGE_MB` (default 10 MB), checked for allowed MIME types and
+  real image file signatures, and sent to the configured vision provider for
+  that request only. The vision prompt treats text inside images as untrusted
+  (not instructions) and explicitly flags non-WMS images; the backend rejects
+  payloads marked as non-warehouse or with no extracted slots (returns 422) so
+  a bad upload never replaces the current workspace layout. A daily
+  provider-call cap (`VISION_DAILY_LIMIT`, default 50 per UTC day per process;
+  0 disables) limits credit burn. With hosted providers the image leaves your
+  server to that provider; use Ollama if screenshots must stay local.
 - **Built-in HTTP safeguards:** security headers + Content-Security-Policy,
   same-origin API by default (cross-origin browser access disabled unless
   `CORS_ORIGINS` is set), per-IP in-memory rate limits (30/min optimize, 20/min
@@ -153,17 +166,86 @@ All optimization/scenario requests use the shared `WarehouseLayout` schema:
 - `POST /api/routes` — generate exact comb-layout pick routes for a layout and
   list of orders (list of SKU-id lists). Returns ordered stops, polyline path,
   and exact route distance.
-- `POST /api/warehouse/extract` — upload a WMS layout screenshot (`multipart`
-  field `file`) and get back a normalized, editable `WarehouseLayout` plus
-  `confidence`, `notes`, `needs_review`, and `warnings`. Image is processed by
-  an OpenAI-compatible vision model; user review/correction in the frontend is
-  expected before optimizing.
+- `POST /api/warehouse/import` — upload a CSV or JSON warehouse layout export
+  (`multipart` field `file`) and get back a validated `WarehouseLayout`, the
+  reading `summary`, `format`, `notes`, and `warnings`. This is the recommended
+  input path and needs no model or API key.
+- `POST /api/warehouse/extract` — optional WMS screenshot extraction: upload an
+  image (`multipart` field `file`) and get back a normalized `WarehouseLayout`
+  plus a reading `summary` and `confidence`, `notes`, `needs_review`, and
+  `warnings`. Requires a configured vision model; review the grid/reading
+  summary before trusting results.
 - `GET /api/health`, `GET /api/settings` — status and vision provider readiness.
 
 Full request/response schemas are defined in `backend/app/schemas.py` and shown
 in `/docs` / `/openapi.json`.
 
-## Vision model for WMS screenshot extraction
+## Layout import formats (CSV / JSON)
+
+CSV/JSON import is exact and deterministic — no vision model is needed. The UI
+has **CSV template** / **JSON template** download links under the message box.
+
+### CSV (one row per occupied slot)
+
+```csv
+# name: Main warehouse
+# n_aisles: 4
+# slots_per_aisle: 5
+# pitch: 3.0
+# layout_type: comb
+# inactive_slots: 19
+aisle,depth,sku,category
+1,1,SKU-101,0
+1,2,SKU-102,0
+2,1,SKU-103,1
+```
+
+- Required columns: `aisle`, `depth`, `sku` (header names are case-insensitive;
+  common aliases like `aisle_id`, `sku_code`, `product` are accepted).
+- Optional columns: `category`, `active` / `status` (`active`/`inactive`,
+  `true`/`false`). Rows with an empty `sku` and active status are empty slots.
+- `aisle` is **1-based by default** and converted to the internal 0-based grid.
+  If any row uses aisle `0`, the file is treated as 0-based. Override with
+  `# aisle_base: 0` or `# aisle_base: 1`.
+- `depth` is 1-based from the front cross aisle.
+- `#` comment lines carry optional metadata: `name`, `n_aisles`,
+  `slots_per_aisle`, `pitch`, `layout_type`, `active_slots` or
+  `inactive_slots` (comma-separated **0-based slot ids** =
+  `aisle0 * slots_per_aisle + (depth - 1)`).
+- If dimensions are omitted they are inferred from the rows present.
+- `category` can be numeric or a label (labels are mapped to ids); if omitted,
+  categories are inferred from SKU labels so demand shifts still work.
+- File must be UTF-8, up to `MAX_IMPORT_MB` (default 5 MB), max 5000 SKUs.
+
+### JSON
+
+Friendlier format:
+
+```json
+{
+  "name": "Main warehouse",
+  "n_aisles": 4,
+  "slots_per_aisle": 5,
+  "pitch": 3.0,
+  "layout_type": "comb",
+  "inactive_slots": [19],
+  "slots": [
+    {"aisle": 1, "depth": 1, "sku": "SKU-101", "category": 0},
+    {"aisle": 1, "depth": 2, "sku": "SKU-102", "category": 0}
+  ]
+}
+```
+
+Aisle rules, optional `active`/`status` per slot, derived dimensions, and
+category inference are the same as CSV. `slots` may also be named `placements`,
+`skus`, or `occupied_slots`. The full internal `WarehouseLayout` schema
+(`n_aisles`, `slots_per_aisle`, `active_slots`, `loc0`, `sku_catalog`) is also
+accepted and round-trips exactly.
+
+## Vision model for WMS screenshot extraction (optional)
+
+The CSV/JSON importer above works with no model configured. Screenshot
+extraction (`/api/warehouse/extract`) is optional and requires a vision model.
 
 Copy `.env.example` to `.env` in the repo root and uncomment one option. The
 backend loads `.env` automatically on startup; real environment variables
@@ -192,23 +274,40 @@ VISION_MODEL=<a vision-capable model id currently offered by your provider>
 # VISION_API_BASE=https://openrouter.ai/api/v1   # defaults per provider, or set for custom
 ```
 
-Optional: `VISION_TIMEOUT` (default 60s), `VISION_MAX_TOKENS` (default 8192),
-`VISION_MAX_IMAGE_MB` (default 10). Check readiness with `GET /api/settings`
-(reports `vision_configured`, never returns the API key). If the vision provider
-is missing/invalid, `/api/warehouse/extract` returns 503 (or 502 on provider
-errors). The extraction prompt asks the model to return only strict JSON; the
-backend validates it and normalizes slots/SKUs into a layout for the frontend
-editor.
+Optional: `VISION_TIMEOUT` (default 60s), `VISION_MAX_TOKENS` (default 8192;
+raise to `16384` if dense screenshots get cut off), `VISION_MAX_IMAGE_MB`
+(default 10), `VISION_DAILY_LIMIT` (default 50 provider calls per UTC day per
+process; `0` disables). Check readiness with `GET /api/settings` (reports
+`vision_configured`, never returns the API key). If the vision provider is
+missing/invalid, `/api/warehouse/extract` returns 503 (or 502 on provider
+errors).
 
-## Screenshot → optimize flow
+**Accuracy expectations:** screenshot extraction requires a vision-capable
+model — there is no deterministic OCR/grid parser in this repo, so without a
+configured provider uploads cannot be read (the demo and any API-supplied
+layout still optimize normally). Even with a good model, screenshots are a
+lossy input: dense grids, tiny labels, low resolution, or angled photos cause
+misreads. The prompt prioritizes accuracy over coverage (unreadable labels are
+flagged for review rather than guessed), and the response includes a reading
+summary so gaps are visible. For production-grade accuracy, a WMS CSV/JSON
+export (exact grid + SKU rows) is the better input format and can be added as
+a separate import endpoint. Also note that travel math uses synthetic demand
+generated from the layout (and your demand-shift prompts), not real order
+history.
 
-1. Frontend uploads a WMS layout screenshot to `/api/warehouse/extract`.
-2. User reviews/corrects the returned `WarehouseLayout` (grid size, active
-   slots, SKU placements/names).
-3. Frontend sends the corrected layout + structured scenario deltas (from the
-   user's hypothetical) to `/api/optimize`.
-4. Show before/after map, moved SKUs, proxy/exact math, and pick routes from
-   `sample_routes` (or call `/api/routes` for more orders).
+## Layout import → optimize flow
+
+1. Frontend uploads a CSV/JSON layout export to `/api/warehouse/import`.
+2. Backend parses/validates rows into a `WarehouseLayout` and returns a reading
+   `summary`, `notes`, and `warnings`.
+3. Frontend shows the imported layout card and immediately runs baseline
+   `/api/optimize` on it.
+4. Describe a demand shift to rerun `/api/optimize` with structured deltas; the
+   UI shows before/after maps, moved SKUs, proxy/exact math, and sample routes
+   from `sample_routes` (or call `/api/routes` for more orders).
+
+Optional screenshot path: upload an image to `/api/warehouse/extract` (requires
+a configured vision model) and it returns the same `layout` + `summary` shape.
 
 ## Layout
 
@@ -225,8 +324,9 @@ editor.
 - `backend/app/services/scenario.py` — demand deltas → train/test order sets, scenario text parser
 - `backend/app/services/optimize.py` — shared optimization/metrics service
 - `backend/app/services/routes.py` — exact comb pick-route strategy
-- `backend/app/services/extraction.py` — vision payload → editable layout
-- `backend/app/providers/vision.py` — OpenAI-compatible vision provider
+- `backend/app/services/extraction.py` — vision payload → normalized layout + summary
+- `backend/app/services/import_layout.py` — CSV/JSON layout export parser/validator
+- `backend/app/providers/vision.py` — optional OpenAI-compatible vision provider
 - `backend/app/security.py` — security headers, body caps, per-IP rate limiting
 - `backend/app/main.py` — FastAPI endpoints + static serving of built frontend
 - `Dockerfile` / `.dockerignore` — single-image deployment (API + frontend)

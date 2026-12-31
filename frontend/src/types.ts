@@ -175,8 +175,22 @@ export type OptimizeResponse = {
   solver_notes: string
 }
 
+export type ExtractionSummary = {
+  n_aisles: number
+  slots_per_aisle: number
+  total_slots: number
+  active_slots: number
+  inactive_slots: number
+  occupied_slots: number
+  fill_rate_pct: number
+  unique_sku_labels: number
+  categories_used: number
+  warnings_count: number
+}
+
 export type ExtractionResponse = {
   layout: WarehouseLayout
+  summary: ExtractionSummary
   provider: string
   model: string
   confidence: number
@@ -184,6 +198,14 @@ export type ExtractionResponse = {
   notes: string
   warnings: string[]
   raw_text: string | null
+}
+
+export type LayoutImportResponse = {
+  layout: WarehouseLayout
+  summary: ExtractionSummary
+  format: 'csv' | 'json'
+  notes: string
+  warnings: string[]
 }
 
 export type SettingsInfo = {

@@ -291,6 +291,7 @@ class VisionExtractionPayload(BaseModel):
     slots_per_aisle: int = Field(gt=0, le=500)
     pitch: float = Field(default=3.0, gt=0, le=1000)
     layout_type: Literal["comb", "custom"] = "comb"
+    is_warehouse_layout: bool = True
     inactive_slots: list[int] = Field(default_factory=list, max_length=MAX_SLOTS)
     occupied_slots: list[ExtractedOccupiedSlot] = Field(
         default_factory=list, max_length=MAX_SKUS
@@ -300,8 +301,22 @@ class VisionExtractionPayload(BaseModel):
     needs_review: bool = True
 
 
+class ExtractionSummary(BaseModel):
+    n_aisles: int
+    slots_per_aisle: int
+    total_slots: int
+    active_slots: int
+    inactive_slots: int
+    occupied_slots: int
+    fill_rate_pct: float
+    unique_sku_labels: int
+    categories_used: int
+    warnings_count: int
+
+
 class ExtractionResponse(BaseModel):
     layout: WarehouseLayout
+    summary: ExtractionSummary
     provider: str
     model: str
     confidence: float
@@ -309,6 +324,14 @@ class ExtractionResponse(BaseModel):
     notes: str
     warnings: list[str] = Field(default_factory=list)
     raw_text: str | None = None
+
+
+class LayoutImportResponse(BaseModel):
+    layout: WarehouseLayout
+    summary: ExtractionSummary
+    format: Literal["csv", "json"]
+    notes: str = ""
+    warnings: list[str] = Field(default_factory=list)
 
 
 class SettingsInfo(BaseModel):

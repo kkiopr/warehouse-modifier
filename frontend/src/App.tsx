@@ -11,8 +11,8 @@ import {
   ApiError,
   API_DISPLAY,
   createSyntheticLayout,
-  extractWarehouse,
   getHealth,
+  importWarehouseLayout,
   parseScenario,
   runOptimization,
 } from './api'
@@ -22,11 +22,12 @@ import {
   describeDelta,
   formatNumber,
   formatPct,
+  layoutImportSummaryText,
   layoutSummary,
 } from './format'
 import type {
   DemandDelta,
-  ExtractionResponse,
+  LayoutImportResponse,
   OptimizeResponse,
   ScenarioParseResponse,
   WarehouseLayout,
@@ -67,14 +68,47 @@ const DEMO_REQUEST = {
   name: 'demo',
 }
 
-const ALLOWED_IMAGE_TYPES = [
-  'image/png',
-  'image/jpeg',
-  'image/jpg',
-  'image/webp',
-  'image/gif',
-  'image/bmp',
-]
+const ALLOWED_IMPORT_EXTENSIONS = ['.csv', '.json']
+const IMPORT_ACCEPT = '.csv,.json,text/csv,application/json'
+
+const CSV_TEMPLATE = `# name: Example warehouse
+# n_aisles: 4
+# slots_per_aisle: 5
+# pitch: 3.0
+# layout_type: comb
+# inactive_slots: 19
+# Aisles are 1-based by default; use "# aisle_base: 0" for 0-based files.
+aisle,depth,sku,category
+1,1,SKU-101,0
+1,2,SKU-102,0
+2,1,SKU-103,1
+2,3,SKU-104,1
+3,1,SKU-105,2
+3,4,SKU-106,2
+4,2,SKU-107,3
+`
+
+const JSON_TEMPLATE = JSON.stringify(
+  {
+    name: 'Example warehouse',
+    n_aisles: 4,
+    slots_per_aisle: 5,
+    pitch: 3.0,
+    layout_type: 'comb',
+    inactive_slots: [19],
+    slots: [
+      { aisle: 1, depth: 1, sku: 'SKU-101', category: 0 },
+      { aisle: 1, depth: 2, sku: 'SKU-102', category: 0 },
+      { aisle: 2, depth: 1, sku: 'SKU-103', category: 1 },
+      { aisle: 2, depth: 3, sku: 'SKU-104', category: 1 },
+      { aisle: 3, depth: 1, sku: 'SKU-105', category: 2 },
+      { aisle: 3, depth: 4, sku: 'SKU-106', category: 2 },
+      { aisle: 4, depth: 2, sku: 'SKU-107', category: 3 },
+    ],
+  },
+  null,
+  2,
+)
 
 const QUICK_PROMPTS = [
   'categories 0 and 1 x3',
@@ -83,7 +117,7 @@ const QUICK_PROMPTS = [
 ]
 
 type MessagePayload =
-  | { kind: 'layout'; extraction: ExtractionResponse }
+  | { kind: 'layout'; report: LayoutImportResponse }
   | { kind: 'result'; result: OptimizeResponse }
 
 type Message = {
@@ -94,7 +128,7 @@ type Message = {
   payload?: MessagePayload
 }
 
-type BusyState = 'boot' | 'extract' | 'optimize' | 'parse' | null
+type BusyState = 'boot' | 'import' | 'optimize' | 'parse' | null
 type ConnectionState = 'connecting' | 'online' | 'offline'
 
 type ReplyContext = {
@@ -104,7 +138,7 @@ type ReplyContext = {
   unresolved: string[]
 }
 
-type IconName = 'box' | 'send' | 'plus' | 'stop' | 'image'
+type IconName = 'box' | 'send' | 'plus' | 'stop' | 'file'
 
 function Icon({ name, className = 'size-4' }: { name: IconName; className?: string }) {
   const paths: Record<IconName, ReactNode> = {
@@ -117,11 +151,10 @@ function Icon({ name, className = 'size-4' }: { name: IconName; className?: stri
     send: <path d="M12 19V5m-6 6 6-6 6 6" />,
     plus: <path d="M12 5v14M5 12h14" />,
     stop: <rect x="7" y="7" width="10" height="10" rx="1" fill="currentColor" stroke="none" />,
-    image: (
+    file: (
       <>
-        <rect x="3" y="4" width="18" height="16" rx="2" />
-        <circle cx="8.5" cy="9.5" r="1.5" />
-        <path d="m21 16-5-5-9 9" />
+        <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+        <path d="M14 3v5h5M8 13h8M8 17h5" />
       </>
     ),
   }
@@ -150,8 +183,8 @@ function errorText(error: unknown): string {
 function replyFor(question: string, ctx: ReplyContext): string {
   const q = question.toLowerCase()
 
-  if (/upload|screenshot|extract|wms|picture|image/.test(q)) {
-    return 'Use the image button next to the message box (or drag a screenshot onto the page) to upload a WMS layout screenshot. I’ll extract the aisles, depths, and SKU placements into an editable layout, then you can describe a demand shift to optimize it.'
+  if (/upload|import|csv|json|screenshot|extract|wms|picture|image|file/.test(q)) {
+    return 'Use the file button next to the message box (or drag a CSV or JSON file onto the page) to upload a warehouse layout export. CSV columns: aisle, depth, sku, and optional category. I’ll validate the layout, show a reading summary, and run baseline optimization right away. You can then describe a demand shift to rerun.'
   }
 
   if (ctx.lastResult && /why|explain|what changed|result|last run|how much|improve/.test(q)) {
@@ -172,13 +205,25 @@ function replyFor(question: string, ctx: ReplyContext): string {
     const scenario = ctx.deltas.length
       ? ctx.deltas.map(d => describeDelta(d, ctx.layout)).join(', ')
       : 'baseline demand'
-    return `Current workspace: ${layoutSummary(ctx.layout)} (${scenario}).\n\nYou can:\n• Upload a WMS layout screenshot with the image button.\n• Describe a demand shift, e.g. “categories 0 and 1 x3” or “SKU-012 x2”.\n• Say “optimize” to re-run with the current scenario.\n• Ask about picking routes, storage capacity, or warehouse layout.`
+    return `Current workspace: ${layoutSummary(ctx.layout)} (${scenario}).\n\nYou can:\n• Upload a CSV or JSON layout export with the file button.\n• Describe a demand shift, e.g. “categories 0 and 1 x3” or “SKU-012 x2”.\n• Say “optimize” to re-run with the current scenario.\n• Ask about picking routes, storage capacity, or warehouse layout.`
   }
 
   if (/^(what about|why|yes|no|how|we|our|mostly|it|can you|tell me|single|cases|pallets|\d)/i.test(question)) {
     return 'Let’s turn that into a small pilot. Pick one area or shift, record how it works today, then change one thing at a time so you can see what made a difference.\n\nTrack the same measure before and after, such as minutes per order, usable storage locations, or inventory discrepancies. What would be the simplest measure for your team to track?'
   }
   return 'I can help you think through warehouse layouts, picking routes, storage capacity, or inventory accuracy.\n\nTell me a little about your space and what you’d like to improve. For example: “We’re running out of pallet positions near shipping.” Then we can explore a practical first step.'
+}
+
+function downloadTextFile(filename: string, text: string, mime: string) {
+  const blob = new Blob([text], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(url)
 }
 
 export default function App() {
@@ -190,7 +235,7 @@ export default function App() {
   const [connection, setConnection] = useState<ConnectionState>('connecting')
   const [backendVersion, setBackendVersion] = useState('')
   const [layout, setLayout] = useState<WarehouseLayout | null>(null)
-  const [layoutSource, setLayoutSource] = useState<'demo' | 'extracted' | null>(null)
+  const [layoutSource, setLayoutSource] = useState<'demo' | 'imported' | null>(null)
   const [deltas, setDeltas] = useState<DemandDelta[]>([])
   const [scenarioText, setScenarioText] = useState('')
   const [lastResult, setLastResult] = useState<OptimizeResponse | null>(null)
@@ -379,48 +424,57 @@ export default function App() {
     }
   }
 
-  async function handleUpload(rawFile: File) {
+  async function handleImport(rawFile: File) {
     if (busy || streaming) return
-    if (!ALLOWED_IMAGE_TYPES.includes(rawFile.type)) {
+    const lowerName = rawFile.name.toLowerCase()
+    if (!ALLOWED_IMPORT_EXTENSIONS.some(ext => lowerName.endsWith(ext))) {
       pushMessage({ role: 'user', text: `Uploaded file: ${rawFile.name}` })
       pushMessage({
         role: 'assistant',
-        text: `That file type (${rawFile.type || 'unknown'}) is not supported. Upload a PNG, JPEG, WebP, GIF, or BMP screenshot of your WMS layout.`,
+        text: 'That file type is not supported. Upload a .csv or .json warehouse layout export (CSV columns: aisle, depth, sku, optional category).',
       })
       setAnnouncement('Unsupported file type.')
       return
     }
 
-    pushMessage({ role: 'user', text: `Uploaded WMS screenshot: ${rawFile.name}` })
+    pushMessage({ role: 'user', text: `Uploaded layout export: ${rawFile.name}` })
     const messageId = pushMessage({
       role: 'assistant',
-      text: 'Reading aisles, slots, and SKU placements from the screenshot…',
+      text: 'Reading aisles, slots, and SKU placements from the layout export…',
       loading: true,
     })
-    setBusy('extract')
-    setAnnouncement('Extracting layout from screenshot.')
+    setBusy('import')
+    setAnnouncement('Importing warehouse layout.')
     try {
-      const extraction = await extractWarehouse(rawFile)
-      setLayout(extraction.layout)
-      setLayoutSource('extracted')
+      const report = await importWarehouseLayout(rawFile)
+      setLayout(report.layout)
+      setLayoutSource('imported')
       setDeltas([])
       setScenarioText('')
       setLastResult(null)
-      const confidence = Math.round(extraction.confidence * 100)
-      const text = `Extracted ${layoutSummary(extraction.layout)} from ${rawFile.name} (${confidence}% confidence, ${
-        extraction.needs_review ? 'needs review' : 'no review flagged'
-      }). You can now describe a demand shift to optimize it.`
+      const text =
+        `Imported ${layoutSummary(report.layout)} from ${rawFile.name}: ${layoutImportSummaryText(report)}. ` +
+        'Running baseline optimization now — describe a demand shift to rerun with different demand.'
       patchMessage(messageId, {
         loading: false,
         text,
-        payload: { kind: 'layout', extraction },
+        payload: { kind: 'layout', report },
       })
       setAnnouncement(text)
+      if (fileInput.current) fileInput.current.value = ''
+      await runOptimize(
+        report.layout,
+        [],
+        `baseline demand on imported layout from ${rawFile.name}`,
+        'Baseline optimization on the imported layout.',
+      )
     } catch (error) {
       const text =
-        error instanceof ApiError && error.status === 503
-          ? 'Screenshot extraction is not available right now. Your current layout is still loaded.'
-          : `Could not extract the layout: ${errorText(error)}`
+        error instanceof ApiError && error.status === 413
+          ? 'That layout file is too large to import (max 5 MB). Your current layout is still loaded.'
+          : error instanceof ApiError && error.status === 415
+            ? 'That file type is not supported. Upload a .csv or .json warehouse layout export.'
+            : `Could not import the layout: ${errorText(error)}`
       patchMessage(messageId, { loading: false, text })
       setAnnouncement(text)
     } finally {
@@ -542,7 +596,7 @@ export default function App() {
         streamReply(
           `Parsed scenario: ${parsedDeltas
             .map(d => describeDelta(d, null))
-            .join(', ')}. No warehouse layout is loaded yet — upload a WMS screenshot with the image button or say “load demo” first.`,
+            .join(', ')}. No warehouse layout is loaded yet — upload a CSV or JSON layout export with the file button or say “load demo” first.`,
         )
         return
       }
@@ -563,7 +617,7 @@ export default function App() {
 
     if (wantsOptimize) {
       if (!layout) {
-        streamReply('I need a warehouse layout first — upload a WMS screenshot with the image button or say “load demo”.')
+        streamReply('I need a warehouse layout first — upload a CSV or JSON layout export with the file button or say “load demo”.')
         return
       }
       const preamble =
@@ -586,7 +640,7 @@ export default function App() {
     event.preventDefault()
     setDragging(false)
     const file = event.dataTransfer.files?.[0]
-    if (file) void handleUpload(file)
+    if (file) void handleImport(file)
   }
 
   const started = messages.length > 0
@@ -609,7 +663,7 @@ export default function App() {
         ? 'bg-rose-300'
         : 'bg-amber-200'
   const heroSubtitle =
-    'Visualize a future before it happens. Upload a WMS screenshot or describe a demand shift below.'
+    'Visualize a future before it happens. Upload a CSV or JSON layout export or describe a demand shift below.'
 
   return (
     <div
@@ -738,7 +792,7 @@ export default function App() {
                         <p className="whitespace-pre-wrap wrap-anywhere">{message.text}</p>
                       )}
                       {message.payload?.kind === 'layout' && (
-                        <LayoutCard extraction={message.payload.extraction} />
+                        <LayoutCard report={message.payload.report} />
                       )}
                       {message.payload?.kind === 'result' && (
                         <ResultCard result={message.payload.result} />
@@ -754,7 +808,7 @@ export default function App() {
           {layout && (
             <div className="mb-2.5 flex flex-wrap items-center gap-1.5 text-[11px] text-mist/80">
               <span className="rounded-full border border-[#d5b6f8]/20 bg-[#4c2d65]/35 px-2.5 py-1">
-                {layoutSource === 'extracted' ? 'Extracted WMS layout' : 'Demo warehouse'} ·{' '}
+                {layoutSource === 'imported' ? 'Imported layout' : 'Demo warehouse'} ·{' '}
                 {layoutSummary(layout)}
               </span>
               <span className="rounded-full border border-[#d5b6f8]/20 bg-[#4c2d65]/35 px-2.5 py-1">
@@ -791,22 +845,22 @@ export default function App() {
             <input
               ref={fileInput}
               type="file"
-              accept={ALLOWED_IMAGE_TYPES.join(',')}
+              accept={IMPORT_ACCEPT}
               className="hidden"
               onChange={event => {
                 const file = event.target.files?.[0]
-                if (file) void handleUpload(file)
+                if (file) void handleImport(file)
               }}
             />
             <button
               type="button"
               onClick={() => fileInput.current?.click()}
               disabled={working}
-              aria-label="Upload WMS layout screenshot"
-              title="Upload WMS layout screenshot"
+              aria-label="Upload CSV or JSON warehouse layout export"
+              title="Upload CSV or JSON warehouse layout export"
               className="grid size-11 shrink-0 place-items-center rounded-[13px] border border-white/10 bg-white/[0.04] text-mist transition-colors enabled:hover:bg-white/10 disabled:opacity-40"
             >
-              <Icon name="image" className="size-[19px]" />
+              <Icon name="file" className="size-[19px]" />
             </button>
             <textarea
               ref={input}
@@ -818,7 +872,7 @@ export default function App() {
               placeholder={
                 started
                   ? 'Describe a demand shift, or say optimize…'
-                  : 'Upload a screenshot or describe a demand shift…'
+                  : 'Upload a CSV/JSON export or describe a demand shift…'
               }
               aria-label="Your warehouse question"
               onKeyDown={event => {
@@ -844,6 +898,29 @@ export default function App() {
             </button>
           </form>
 
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[11px] text-mist/55">
+            <span>
+              CSV columns: aisle (1-based), depth, sku, category (optional). JSON exports work too.
+            </span>
+            <button
+              type="button"
+              onClick={() => downloadTextFile('layout-template.csv', CSV_TEMPLATE, 'text/csv;charset=utf-8')}
+              className="underline decoration-dotted underline-offset-2 transition-colors hover:text-[#fbf7ff]"
+            >
+              CSV template
+            </button>
+            <span className="text-mist/25">·</span>
+            <button
+              type="button"
+              onClick={() =>
+                downloadTextFile('layout-template.json', JSON_TEMPLATE, 'application/json;charset=utf-8')
+              }
+              className="underline decoration-dotted underline-offset-2 transition-colors hover:text-[#fbf7ff]"
+            >
+              JSON template
+            </button>
+          </div>
+
           {!started && connection === 'online' && layout && (
             <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5 text-xs">
               <span className="text-mist/55">Try:</span>
@@ -863,7 +940,7 @@ export default function App() {
 
           {dragging && (
             <p className="mt-3 text-center text-xs text-[#e0bfff]" role="status">
-              Drop the WMS screenshot to extract the layout.
+              Drop the CSV or JSON layout export to import it.
             </p>
           )}
 

@@ -84,6 +84,32 @@ export default function ResultCard({ result }: { result: OptimizeResponse }) {
   const resolved = result.scenario_summary.resolved_deltas
   const moved = result.moved_skus
   const movedSlots = moved.map(m => m.to_slot)
+  const scenarioLabel =
+    resolved.length > 0
+      ? resolved
+          .map(
+            item =>
+              `${describeDelta(
+                {
+                  target_type: item.target_type,
+                  target: item.target,
+                  multiplier: item.multiplier,
+                },
+                result.warehouse,
+              )} (${item.matched_count} SKUs)`,
+          )
+          .join(', ')
+      : 'baseline demand (no shifts applied)'
+  const summaryText =
+    `${moved.length} of ${result.math.n_skus} SKUs moved within cap K=${result.math.k_eff}. ` +
+    `Held-out travel ${
+      travelBefore !== null && travelAfter !== null
+        ? `${formatNumber(travelBefore, 0)} → ${formatNumber(travelAfter, 0)} (${formatPct(travelChangePct)} vs ${referenceLabel})`
+        : formatNumber(travelAfter, 0)
+    }. ` +
+    `Average travel per order ${formatNumber(best?.avg_travel_per_order ?? null, 1)} ` +
+    `(solver: ${result.best_solver.toUpperCase()}, ${result.math.train_orders.toLocaleString()} train / ${result.math.test_orders.toLocaleString()} held-out orders). ` +
+    `Scenario: ${scenarioLabel}.`
 
   return (
     <div className="mt-3 w-full max-w-[700px] rounded-2xl border border-[#d5b6f8]/20 bg-[#3a2150]/55 p-4 text-sm text-[#fbf7ff] shadow-[0_16px_40px_-24px_#12091e]">
@@ -110,6 +136,11 @@ export default function ResultCard({ result }: { result: OptimizeResponse }) {
         >
           {travelChangePct === null ? 'n/a' : `${formatPct(travelChangePct)} travel`}
         </span>
+      </div>
+
+      <div className="mt-3 rounded-xl border border-[#d5b6f8]/18 bg-[#4c2d65]/25 p-3 text-[12px] leading-relaxed text-mist/90">
+        <span className="font-semibold text-[#fbf7ff]">Summary: </span>
+        {summaryText}
       </div>
 
       <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">

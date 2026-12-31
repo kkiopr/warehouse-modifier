@@ -1,4 +1,4 @@
-import type { DemandDelta, WarehouseLayout } from './types'
+import type { DemandDelta, LayoutImportResponse, WarehouseLayout } from './types'
 
 export function formatNumber(value: number | null | undefined, digits = 0): string {
   if (value === null || value === undefined || Number.isNaN(value)) return '—'
@@ -36,4 +36,17 @@ export function activeSlotCount(layout: WarehouseLayout): number {
 
 export function layoutSummary(layout: WarehouseLayout): string {
   return `${layout.n_aisles}×${layout.slots_per_aisle} slots · ${layout.sku_catalog.length} SKUs · ${activeSlotCount(layout)} active`
+}
+
+export function layoutImportSummaryText(report: LayoutImportResponse): string {
+  const s = report.summary
+  const warnings = report.warnings.length
+    ? `${report.warnings.length} warning${report.warnings.length === 1 ? '' : 's'}`
+    : 'no warnings'
+  return (
+    `${s.n_aisles} aisles × ${s.slots_per_aisle} depths, ` +
+    `${s.occupied_slots}/${s.active_slots} active slots occupied (${formatNumber(s.fill_rate_pct, 0)}% fill), ` +
+    `${s.unique_sku_labels} unique SKU label${s.unique_sku_labels === 1 ? '' : 's'} across ` +
+    `${s.categories_used} categor${s.categories_used === 1 ? 'y' : 'ies'} (${warnings})`
+  )
 }
