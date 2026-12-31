@@ -284,19 +284,20 @@ def test_extract_with_fake_provider_normalizes_layout():
             "needs_review": False,
         }
     )
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"fake-png-bytes"
     fake = FakeVisionProvider(payload)
     app.dependency_overrides[get_vision_provider] = lambda: fake
     try:
         r = client.post(
             "/api/warehouse/extract",
-            files={"file": ("wms-layout.png", b"fake-png-bytes", "image/png")},
+            files={"file": ("wms-layout.png", png_bytes, "image/png")},
         )
     finally:
         app.dependency_overrides.clear()
 
     assert r.status_code == 200, r.text
     data = r.json()
-    assert fake.calls == [(len(b"fake-png-bytes"), "image/png")]
+    assert fake.calls == [(len(png_bytes), "image/png")]
     assert data["provider"] == "fake"
     assert data["model"] == "fake-vision-1"
     assert data["confidence"] == pytest.approx(0.8)
@@ -326,6 +327,41 @@ def test_extract_rejects_non_image_type():
     finally:
         app.dependency_overrides.clear()
     assert r.status_code == 415
+
+
+def test_extract_rejects_fake_image_bytes():
+    fake = FakeVisionProvider(
+        VisionExtractionPayload(n_aisles=1, slots_per_aisle=1, occupied_slots=[])
+    )
+    app.dependency_overrides[get_vision_provider] = lambda: fake
+    try:
+        r = client.post(
+            "/api/warehouse/extract",
+            files={"file": ("layout.png", b"<html>not a png</html>", "image/png")},
+        )
+    finally:
+        app.dependency_overrides.clear()
+    assert r.status_code == 400
+    assert "not a valid image/png" in r.json()["detail"]
+
+
+def test_security_headers_and_api_no_store():
+    r = client.get("/api/health")
+    assert r.headers["cache-control"] == "no-store"
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["x-frame-options"] == "DENY"
+    assert "default-src 'self'" in r.headers["content-security-policy"]
+
+
+def test_rate_limiter_enforces_window():
+    from backend.app.security import RateLimiter
+
+    limiter = RateLimiter(window_seconds=60.0)
+    assert limiter.check("ip:test", 2) == (True, 0.0)
+    assert limiter.check("ip:test", 2) == (True, 0.0)
+    allowed, retry_after = limiter.check("ip:test", 2)
+    assert allowed is False
+    assert retry_after > 0
 
 
 def test_vision_provider_calls_openai_compatible_endpoint(monkeypatch):

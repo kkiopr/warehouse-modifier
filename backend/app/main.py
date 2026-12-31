@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import numpy as np
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from backend.app.providers.vision import (
@@ -28,13 +30,14 @@ from backend.app.schemas import (
     SyntheticLayoutRequest,
     WarehouseLayout,
 )
+from backend.app.security import SecurityMiddleware
 from backend.app.services.extraction import payload_to_layout
 from backend.app.services.layout import synthetic_layout, warehouse_from_layout
 from backend.app.services.optimize import OptimizationError, run_experiment
 from backend.app.services.routes import routes_for_lists
 from backend.app.services.scenario import parse_scenario_text
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 MAX_IMAGE_BYTES = int(float(os.getenv("VISION_MAX_IMAGE_MB") or "10") * 1024 * 1024)
 ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif", "image/bmp"}
 
@@ -47,13 +50,25 @@ app = FastAPI(
     ),
 )
 
+# Stateless by design: no database, no sessions, no server-side file writes.
+# SecurityMiddleware is the inner layer; CORSMiddleware (when configured) wraps it.
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # dev-friendly; restrict via reverse proxy/CORS config in production
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    SecurityMiddleware,
+    upload_max_bytes=MAX_IMAGE_BYTES + 2 * 1024 * 1024,
 )
+
+# Cross-origin browser access is disabled unless explicitly allowlisted.
+# The bundled frontend is same-origin (FastAPI serves it, or Vite proxies /api),
+# so CORS is only needed for separate frontend/backend deployments.
+_cors_origins = [o.strip() for o in (os.getenv("CORS_ORIGINS") or "").split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type"],
+    )
 
 
 @app.exception_handler(OptimizationError)
@@ -146,9 +161,23 @@ def routes(req: RouteRequest) -> RouteResponse:
     )
 
 
+def _matches_image_type(content_type: str, data: bytes) -> bool:
+    if content_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type in ("image/jpeg", "image/jpg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if content_type == "image/gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if content_type == "image/bmp":
+        return data.startswith(b"BM")
+    if content_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
 @app.post("/api/warehouse/extract", response_model=ExtractionResponse)
 async def extract_warehouse(
-    file: UploadFile = File(..., description="WMS layout screenshot (PNG/JPEG/WebP)"),
+    file: UploadFile = File(..., description="WMS layout screenshot (PNG/JPEG/WebP/GIF/BMP)"),
     provider: VisionProvider = Depends(get_vision_provider),
 ) -> ExtractionResponse:
     content_type = (file.content_type or "").lower()
@@ -157,13 +186,19 @@ async def extract_warehouse(
             status_code=415,
             detail=f"unsupported image content type {content_type!r}; allowed: {sorted(ALLOWED_IMAGE_TYPES)}",
         )
-    data = await file.read()
+    # Read at most one byte past the limit so oversized uploads are never buffered in full.
+    data = await file.read(MAX_IMAGE_BYTES + 1)
     if not data:
         raise HTTPException(status_code=400, detail="uploaded image is empty")
     if len(data) > MAX_IMAGE_BYTES:
         raise HTTPException(
             status_code=413,
-            detail=f"image is too large ({len(data)} bytes); max is {MAX_IMAGE_BYTES} bytes",
+            detail=f"image is too large; max is {MAX_IMAGE_BYTES} bytes",
+        )
+    if not _matches_image_type(content_type, data):
+        raise HTTPException(
+            status_code=400,
+            detail=f"uploaded file is not a valid {content_type} image",
         )
     payload = await run_in_threadpool(provider.extract_layout, data, content_type)
     layout, warnings = payload_to_layout(payload, name=file.filename or "extracted")
@@ -177,3 +212,23 @@ async def extract_warehouse(
         warnings=warnings,
         raw_text=None,
     )
+
+
+# --------------------------------------------------------------------------- built frontend (same-origin hosting)
+# Running `npm run build` in frontend/ produces frontend/dist. When present, the
+# API serves that SPA so one process/container hosts both UI and API.
+_default_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+_frontend_dist = Path(os.getenv("FRONTEND_DIST") or _default_dist).resolve()
+if _frontend_dist.is_dir():
+    _assets_dir = _frontend_dist / "assets"
+    if _assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_frontend(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        target = (_frontend_dist / full_path).resolve()
+        if target.is_file() and (_frontend_dist == target or _frontend_dist in target.parents):
+            return FileResponse(target)
+        return FileResponse(_frontend_dist / "index.html", headers={"Cache-Control": "no-cache"})

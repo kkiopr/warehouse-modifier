@@ -57,18 +57,81 @@ cannot reach a local backend; run this local copy instead. To publish it back
 to Figma Make you would need a publicly reachable backend URL and to replace
 the `/api` references with that base URL.
 
-On load the chat connects to `/api/health` and `/api/settings` and loads a demo
-warehouse (`16×25`, 300 SKUs, 8 categories). You can then:
+On load the chat connects to `/api/health` and loads a demo warehouse
+(`16×25`, 300 SKUs, 8 categories). You can then:
 
 - Upload or drag a WMS layout screenshot (image button) to call
-  `/api/warehouse/extract`. If no vision provider is configured the UI says so
-  and keeps the current layout.
+  `/api/warehouse/extract`. If extraction is unavailable the message explains
+  that and keeps the current layout.
 - Describe a demand shift such as `categories 0 and 1 x3`, `SKU-012 x2`, or
   `all SKUs +50%`. The text is parsed by `/api/scenario/parse`, then
   `/api/optimize` runs VNS/ALNS and renders before/after heatmaps, moved SKUs,
   solver metrics, and sample pick routes.
 - Say `optimize`, `clear scenario`, or `load demo` to control the workspace;
   general warehouse questions still get canned guidance replies.
+
+## Host as a website
+
+The simplest deployment is **one service**: FastAPI serves both `/api` and the
+built frontend from the same origin. No CORS or API-base configuration needed.
+
+### Option 1: Docker (works on Render, Railway, Fly.io, VPS, etc.)
+
+```bash
+docker build -t warehouse-modifier .
+docker run --rm -p 8000:8000 --env-file .env warehouse-modifier
+# open http://localhost:8000
+```
+
+- Set `VISION_*` variables in the hosting dashboard (or `--env-file`) — never
+  bake them into the frontend or commit `.env`.
+- **Render**: create a Web Service from the repo, choose Docker, health check
+  path `/api/health`, add env vars.
+- **Railway / Fly.io**: deploy the repo Dockerfile, expose port `8000`, add env
+  vars; Fly needs `internal_port = 8000` in `fly.toml`.
+- **VPS**: run the container behind Caddy/nginx with HTTPS (Let's Encrypt), or
+  use the platform's TLS. On a VPS, set `FORWARDED_ALLOW_IPS=127.0.0.1` (or your
+  proxy's IP) and run Uvicorn behind the proxy; on a managed container platform
+  where traffic only arrives through the platform proxy, set
+  `FORWARDED_ALLOW_IPS=*` so rate limiting keys on the real client IP.
+- Vision on a hosted site: hosted providers (OpenRouter/OpenAI) are easiest.
+  Local Ollama requires running Ollama somewhere reachable from the container
+  (usually a bigger VPS), and by default the backend expects Ollama at
+  `http://localhost:11434/v1`.
+
+### Option 2: Run directly on a server
+
+```bash
+cd frontend && npm ci && npm run build && cd ..
+pip install -r requirements.txt
+uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --proxy-headers
+```
+
+When `frontend/dist` exists, opening `http://localhost:8000` serves the app.
+Put nginx/Caddy in front for HTTPS and optionally request/rate limits.
+
+## Sessions, privacy, and safety
+
+- **No accounts or sessions.** The server keeps no database, no cookies, no
+  server-side session state, and writes no uploaded files to disk. Chat state
+  lives only in browser memory; closing/refreshing the tab ends the session.
+  API responses send `Cache-Control: no-store`.
+- **Uploads** are processed in memory, limited to `VISION_MAX_IMAGE_MB`
+  (default 10 MB), checked for allowed MIME types and real image file
+  signatures, and sent to the configured vision provider for that request only.
+  With hosted providers the image leaves your server to that provider; use
+  Ollama if screenshots must stay local.
+- **Built-in HTTP safeguards:** security headers + Content-Security-Policy,
+  same-origin API by default (cross-origin browser access disabled unless
+  `CORS_ORIGINS` is set), per-IP in-memory rate limits (30/min optimize, 20/min
+  extract, 300/min other API by default; tune with `RATE_LIMIT_*`), JSON body
+  size cap (`MAX_JSON_BODY_BYTES`), bounded layout/order/time limits, and
+  non-root Docker user.
+- **Residual risks to remember:** there is no login, so anyone with the URL can
+  spend optimizer CPU and vision-provider credits. The in-memory limiter is per
+  process; for serious public traffic add edge rate limiting/WAF (Cloudflare,
+  platform proxy) and optionally a CAPTCHA/Turnstile or access gate. Keep API
+  keys server-side only, serve over HTTPS, and monitor provider usage/billing.
 
 ## Backend API
 
@@ -102,26 +165,40 @@ in `/docs` / `/openapi.json`.
 
 ## Vision model for WMS screenshot extraction
 
-Set environment variables (see `.env.example`):
+Copy `.env.example` to `.env` in the repo root and uncomment one option. The
+backend loads `.env` automatically on startup; real environment variables
+(including your hosting dashboard's env vars) take precedence. Restart the API
+after changing it.
+
+**Option A — local Ollama (free, offline):**
 
 ```bash
-# Option A: local Ollama (free, offline)
+# 1) Install Ollama, then in a terminal:
+ollama pull qwen2.5vl:7b
+ollama serve
+
+# 2) In repo-root .env (or PowerShell $env:VISION_PROVIDER="ollama", etc.):
 VISION_PROVIDER=ollama
 VISION_MODEL=qwen2.5vl:7b
 VISION_API_BASE=http://localhost:11434/v1
+```
 
-# Option B: hosted OpenAI-compatible provider (OpenRouter, OpenAI, etc.)
-VISION_PROVIDER=openrouter
+**Option B — hosted provider (OpenRouter / OpenAI / other OpenAI-compatible):**
+
+```bash
+VISION_PROVIDER=openrouter            # or: openai, openai_compatible
 VISION_API_KEY=your-key
 VISION_MODEL=<a vision-capable model id currently offered by your provider>
+# VISION_API_BASE=https://openrouter.ai/api/v1   # defaults per provider, or set for custom
 ```
 
 Optional: `VISION_TIMEOUT` (default 60s), `VISION_MAX_TOKENS` (default 8192),
-`VISION_MAX_IMAGE_MB` (default 10). If the vision provider is not configured,
-`/api/warehouse/extract` returns 503 with a clear message; manual layout entry
-still works through the layout schema. The extraction prompt asks the model to
-return only strict JSON; the backend validates it and normalizes slots/SKUs into
-a layout for the frontend editor.
+`VISION_MAX_IMAGE_MB` (default 10). Check readiness with `GET /api/settings`
+(reports `vision_configured`, never returns the API key). If the vision provider
+is missing/invalid, `/api/warehouse/extract` returns 503 (or 502 on provider
+errors). The extraction prompt asks the model to return only strict JSON; the
+backend validates it and normalizes slots/SKUs into a layout for the frontend
+editor.
 
 ## Screenshot → optimize flow
 
@@ -150,6 +227,8 @@ a layout for the frontend editor.
 - `backend/app/services/routes.py` — exact comb pick-route strategy
 - `backend/app/services/extraction.py` — vision payload → editable layout
 - `backend/app/providers/vision.py` — OpenAI-compatible vision provider
-- `backend/app/main.py` — FastAPI endpoints
+- `backend/app/security.py` — security headers, body caps, per-IP rate limiting
+- `backend/app/main.py` — FastAPI endpoints + static serving of built frontend
+- `Dockerfile` / `.dockerignore` — single-image deployment (API + frontend)
 - `tests/test_algorithms.py` — core unit tests
 - `backend/tests/test_api.py` — API and extraction tests

@@ -7,25 +7,29 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 
 # --------------------------------------------------------------------------- layout
+MAX_SKUS = 5000
+MAX_SLOTS = 100_000
+
+
 class SkuInfo(BaseModel):
     id: int = Field(ge=0)
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=200)
     category: int = Field(default=0, ge=0)
 
 
 class WarehouseLayout(BaseModel):
     """Digital representation of a warehouse slotting layout (frontend-editable)."""
 
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=200)
     layout_type: Literal["comb", "custom"] = "comb"
-    n_aisles: int = Field(gt=0)
-    slots_per_aisle: int = Field(gt=0)
-    pitch: float = Field(default=3.0, gt=0)
+    n_aisles: int = Field(gt=0, le=200)
+    slots_per_aisle: int = Field(gt=0, le=500)
+    pitch: float = Field(default=3.0, gt=0, le=1000)
     # None means all slots are active.
-    active_slots: list[int] | None = None
+    active_slots: list[int] | None = Field(default=None, max_length=MAX_SLOTS)
     # loc0[i] is the slot occupied by SKU i in the current/snapshot layout.
-    loc0: list[int] = Field(default_factory=list)
-    sku_catalog: list[SkuInfo] = Field(default_factory=list)
+    loc0: list[int] = Field(default_factory=list, max_length=MAX_SKUS)
+    sku_catalog: list[SkuInfo] = Field(default_factory=list, max_length=MAX_SKUS)
 
     @field_validator("active_slots")
     @classmethod
@@ -94,17 +98,17 @@ class DemandDelta(BaseModel):
 
 
 class ScenarioSpec(BaseModel):
-    text: str | None = None
-    demand_deltas: list[DemandDelta] = Field(default_factory=list)
+    text: str | None = Field(default=None, max_length=4000)
+    demand_deltas: list[DemandDelta] = Field(default_factory=list, max_length=200)
     n_orders: int = Field(default=4000, gt=0, le=100_000)
     seed: int = 10
     test_seed: int | None = None
-    mean_size: float = Field(default=4.0, gt=0)
+    mean_size: float = Field(default=4.0, gt=0, le=10_000)
     p_cat: float = Field(default=0.6, ge=0, le=1)
 
 
 class ScenarioParseRequest(BaseModel):
-    text: str = Field(min_length=1)
+    text: str = Field(min_length=1, max_length=4000)
     warehouse: WarehouseLayout | None = None
 
 
@@ -135,6 +139,15 @@ class OptimizeRequest(BaseModel):
         if not v:
             raise ValueError("at least one solver must be requested")
         return list(dict.fromkeys(v))
+
+    @field_validator("warehouse")
+    @classmethod
+    def _validate_sku_limit(cls, v: WarehouseLayout) -> WarehouseLayout:
+        if len(v.sku_catalog) > MAX_SKUS:
+            raise ValueError(f"layout has too many SKUs (max {MAX_SKUS})")
+        if v.n_aisles * v.slots_per_aisle > MAX_SLOTS:
+            raise ValueError(f"layout has too many slots (max {MAX_SLOTS})")
+        return v
 
 
 class LayoutMetrics(BaseModel):
@@ -247,12 +260,14 @@ class OptimizeResponse(BaseModel):
 # --------------------------------------------------------------------------- routes
 class RouteRequest(BaseModel):
     warehouse: WarehouseLayout
-    loc: list[int] | None = None
-    orders: list[list[int]]
+    loc: list[int] | None = Field(default=None, max_length=MAX_SKUS)
+    orders: list[list[int]] = Field(max_length=500)
 
     @field_validator("orders")
     @classmethod
     def _validate_orders(cls, v: list[list[int]]) -> list[list[int]]:
+        if any(len(order) > 500 for order in v):
+            raise ValueError("each order may contain at most 500 SKUs")
         return [list(o) for o in v]
 
 
@@ -274,11 +289,13 @@ class VisionExtractionPayload(BaseModel):
 
     n_aisles: int = Field(gt=0, le=200)
     slots_per_aisle: int = Field(gt=0, le=500)
-    pitch: float = Field(default=3.0, gt=0)
+    pitch: float = Field(default=3.0, gt=0, le=1000)
     layout_type: Literal["comb", "custom"] = "comb"
-    inactive_slots: list[int] = Field(default_factory=list)
-    occupied_slots: list[ExtractedOccupiedSlot] = Field(default_factory=list)
-    notes: str = ""
+    inactive_slots: list[int] = Field(default_factory=list, max_length=MAX_SLOTS)
+    occupied_slots: list[ExtractedOccupiedSlot] = Field(
+        default_factory=list, max_length=MAX_SKUS
+    )
+    notes: str = Field(default="", max_length=4000)
     confidence: float = Field(default=0.0, ge=0, le=1)
     needs_review: bool = True
 

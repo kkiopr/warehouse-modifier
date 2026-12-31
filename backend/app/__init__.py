@@ -13,3 +13,11 @@ _SRC = _REPO_ROOT / "src"
 for _p in (str(_REPO_ROOT), str(_SRC)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+# Load local `.env` (repo root) if present; real environment variables win.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(_REPO_ROOT / ".env", override=False)
+except ImportError:  # python-dotenv is optional
+    pass

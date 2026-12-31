@@ -41,7 +41,11 @@ class VisionConfig:
 
     @property
     def configured(self) -> bool:
-        return bool(self.api_base and self.model)
+        if not (self.api_base and self.model):
+            return False
+        if self.provider in ("openrouter", "openai") and not self.api_key:
+            return False
+        return True
 
 
 def get_vision_config() -> VisionConfig:
@@ -152,6 +156,8 @@ class OpenAICompatibleVisionProvider:
                 missing.append("VISION_API_BASE")
             if not config.model:
                 missing.append("VISION_MODEL")
+            if config.provider in ("openrouter", "openai") and not config.api_key:
+                missing.append("VISION_API_KEY")
             raise VisionNotConfiguredError(
                 "vision provider is not configured; set " + ", ".join(missing)
             )

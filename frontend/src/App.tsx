@@ -13,7 +13,6 @@ import {
   createSyntheticLayout,
   extractWarehouse,
   getHealth,
-  getSettings,
   parseScenario,
   runOptimization,
 } from './api'
@@ -30,7 +29,6 @@ import type {
   ExtractionResponse,
   OptimizeResponse,
   ScenarioParseResponse,
-  SettingsInfo,
   WarehouseLayout,
 } from './types'
 
@@ -103,7 +101,6 @@ type ReplyContext = {
   layout: WarehouseLayout | null
   deltas: DemandDelta[]
   lastResult: OptimizeResponse | null
-  settings: SettingsInfo | null
   unresolved: string[]
 }
 
@@ -154,9 +151,6 @@ function replyFor(question: string, ctx: ReplyContext): string {
   const q = question.toLowerCase()
 
   if (/upload|screenshot|extract|wms|picture|image/.test(q)) {
-    if (ctx.settings && !ctx.settings.vision_configured) {
-      return 'Screenshot extraction needs a vision model configured on the backend. Set VISION_PROVIDER=ollama with VISION_MODEL=qwen2.5vl:7b (local, free), or VISION_PROVIDER=openrouter with VISION_API_KEY and VISION_MODEL, then restart the API.\n\nYou can still optimize the loaded demo warehouse by describing a demand shift such as “categories 0 and 1 x3”.'
-    }
     return 'Use the image button next to the message box (or drag a screenshot onto the page) to upload a WMS layout screenshot. I’ll extract the aisles, depths, and SKU placements into an editable layout, then you can describe a demand shift to optimize it.'
   }
 
@@ -195,7 +189,6 @@ export default function App() {
   const [announcement, setAnnouncement] = useState('')
   const [connection, setConnection] = useState<ConnectionState>('connecting')
   const [backendVersion, setBackendVersion] = useState('')
-  const [settings, setSettings] = useState<SettingsInfo | null>(null)
   const [layout, setLayout] = useState<WarehouseLayout | null>(null)
   const [layoutSource, setLayoutSource] = useState<'demo' | 'extracted' | null>(null)
   const [deltas, setDeltas] = useState<DemandDelta[]>([])
@@ -229,12 +222,8 @@ export default function App() {
         if (cancelled) return
         setConnection('online')
         setBackendVersion(health.version ?? '')
-        const [settingsResult, demo] = await Promise.all([
-          getSettings().catch(() => null),
-          createSyntheticLayout(DEMO_REQUEST),
-        ])
+        const demo = await createSyntheticLayout(DEMO_REQUEST)
         if (cancelled) return
-        setSettings(settingsResult)
         setLayout(demo)
         setLayoutSource('demo')
         setAnnouncement('Connected to backend. Demo warehouse loaded.')
@@ -428,11 +417,10 @@ export default function App() {
       })
       setAnnouncement(text)
     } catch (error) {
-      const base = errorText(error)
       const text =
         error instanceof ApiError && error.status === 503
-          ? `${base}\n\nThe demo layout is still loaded. Configure a vision provider (see .env.example / README) and restart the API to enable screenshot extraction.`
-          : `Could not extract the layout: ${base}`
+          ? 'Screenshot extraction is not available right now. Your current layout is still loaded.'
+          : `Could not extract the layout: ${errorText(error)}`
       patchMessage(messageId, { loading: false, text })
       setAnnouncement(text)
     } finally {
@@ -506,7 +494,7 @@ export default function App() {
       const offline =
         `I can’t reach the optimizer backend right now (${API_DISPLAY}). Start the API from the repo root with:\n` +
         'uvicorn backend.app.main:app --reload --port 8000\n\n' +
-        replyFor(question, { layout: null, deltas: [], lastResult: null, settings: null, unresolved: [] })
+        replyFor(question, { layout: null, deltas: [], lastResult: null, unresolved: [] })
       streamReply(offline)
       return
     }
@@ -586,7 +574,7 @@ export default function App() {
       return
     }
 
-    streamReply(replyFor(question, { layout, deltas, lastResult, settings, unresolved }))
+    streamReply(replyFor(question, { layout, deltas, lastResult, unresolved }))
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -716,12 +704,6 @@ export default function App() {
               <p className="mx-auto mt-5 max-w-[560px] text-base leading-relaxed text-mist sm:text-[17px]">
                 {heroSubtitle}
               </p>
-              {connection === 'online' && !settings?.vision_configured && (
-                <p className="mx-auto mt-2 max-w-[520px] text-xs leading-relaxed text-mist/65">
-                  Vision model not configured — screenshot extraction will explain how to enable it;
-                  the demo warehouse already works.
-                </p>
-              )}
             </section>
           ) : (
             <section
@@ -802,18 +784,6 @@ export default function App() {
               >
                 Reset demo
               </button>
-              {settings && (
-                <span
-                  title={
-                    settings.vision_configured
-                      ? `Vision provider: ${settings.vision_provider} / ${settings.vision_model ?? 'configured'}`
-                      : 'Set VISION_PROVIDER and VISION_MODEL on the API to enable screenshot extraction'
-                  }
-                  className="ml-auto text-[10px] text-mist/55"
-                >
-                  Vision: {settings.vision_configured ? settings.vision_model ?? 'ready' : 'not configured'}
-                </span>
-              )}
             </div>
           )}
 
@@ -837,11 +807,7 @@ export default function App() {
               onClick={() => fileInput.current?.click()}
               disabled={working}
               aria-label="Upload WMS layout screenshot"
-              title={
-                settings && !settings.vision_configured
-                  ? 'Upload WMS screenshot (vision provider not configured yet)'
-                  : 'Upload WMS layout screenshot'
-              }
+              title="Upload WMS layout screenshot"
               className="grid size-11 shrink-0 place-items-center rounded-[13px] border border-white/10 bg-white/[0.04] text-mist transition-colors enabled:hover:bg-white/10 disabled:opacity-40"
             >
               <Icon name="image" className="size-[19px]" />
